@@ -7,6 +7,7 @@ Attributes:
 """
 
 import json
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal, Self, cast
 
@@ -189,6 +190,28 @@ class System:
         """Return number of bulk degrees of freedom."""
         return self.ndof - self.nsurf
 
+    @staticmethod
+    def _nodal_gradient(inter: Interpolation) -> NDArray[np.floating]:
+        """Return the Cartesian derivative operators on the nodal grid."""
+        partial_xyz = np.array(
+            [inter.partial_x(), inter.partial_y(), inter.partial_z()]
+        )
+        return np.einsum(
+            "mM,aMN,Nn->man",
+            inter.inverse(),
+            partial_xyz,
+            inter.transform(),
+            optimize=True,
+        )
+
+    @cached_property
+    def _energy_gradient(self) -> NDArray[np.floating]:
+        """Build the gradient on demand for the elastic-energy diagnostic."""
+        inter = Interpolation(
+            self.resolution, lmax=self.lmax, angular_grid=self._angular_grid
+        )
+        return self._nodal_gradient(inter)
+
     def _build_operators(self):
         """Build operators for the equations of motion."""
         inter = Interpolation(
@@ -207,16 +230,8 @@ class System:
 
         # Derivative operators
         self.info("  derivative operator")
-        transform = inter.transform()
-        inverse = inter.inverse()
-        partial_xyz = np.array(
-            [inter.partial_x(), inter.partial_y(), inter.partial_z()]
-        )
-
         # partial[p, a, n] = derivative in direction a at point p of basis coeff/vector n
-        partial = np.einsum(
-            "mM,aMN,Nn->man", inverse, partial_xyz, transform, optimize=True
-        )
+        partial = self._nodal_gradient(inter)
 
         # Traction operator
         self.info("  elastic traction operator")
@@ -390,6 +405,7 @@ class System:
             raise ValueError("Invalid cached angular force weights")
         # Angular quadrature weights sum to the surface area of the unit sphere.
         angular_weights = surface_weights * (4 * np.pi / surface_weights.sum())
+        self._surface_work_weights = np.sqrt(angular_weights)
         angles = self._grid[-self.mesh[1] :, 1:]
         st = np.sin(angles[:, 0])
         self._force_node_vectors = np.column_stack(
@@ -409,7 +425,7 @@ class System:
                 node_cosines, self._force_kernel_coefficients
             )
             self._force_kernel_inverse = (
-                np.linalg.pinv(gram) / np.sqrt(angular_weights)[:, None]
+                np.linalg.pinv(gram) / self._surface_work_weights[:, None]
             )
         if (
             self._force_kernel_coefficients.shape != (lmax + 1,)
@@ -419,8 +435,8 @@ class System:
         ):
             raise ValueError("Invalid cached angular force coefficients")
 
-    def _update_force(self) -> None:
-        """Evaluate the lab-frame force distribution at the current body angle."""
+    def _evaluate_lab_force(self) -> NDArray[np.floating]:
+        """Evaluate the weighted cardinal force coefficients at the current angle."""
         direction = (
             self._force_reference_direction @ self._rotation
             if self._loc_lab_fixed
@@ -429,7 +445,11 @@ class System:
         cosines = np.clip(self._force_node_vectors @ direction, -1.0, 1.0)
         kernel = np.polynomial.legendre.legval(cosines, self._force_kernel_coefficients)
         weights = self._force_kernel_inverse @ kernel
-        self._force = (weights[:, None] * self._ext[None, :]).ravel()
+        return (weights[:, None] * self._ext[None, :]).ravel()
+
+    def _update_force(self) -> None:
+        """Store the lab-frame force distribution for the solver."""
+        self._force = self._evaluate_lab_force()
 
     def _build_rotation_projection(self) -> None:
         """Fit full-body rigid motions while preserving bulk equilibrium."""
@@ -576,6 +596,31 @@ class System:
     def surface(self) -> VectorValues:
         """Return displacements of the surface points."""
         return np.array(self._state[-self.mesh[1] :])
+
+    def surface_work_state(self) -> tuple[VectorValues, VectorValues]:
+        """Return lab-frame positions and conjugate forces at the material nodes.
+
+        Pair the returned forces with displacements of the same nodes when
+        integrating external work. Both arrays have shape (surface nodes, 3).
+        """
+        reference = self._reference_xyz[-self.mesh[1] :]
+        positions, _ = self._lab_surface(reference, self.surface())
+        coefficients = (
+            self._evaluate_lab_force()
+            if self._loc_lab_fixed and np.any(self._ext)
+            else self._force
+        )
+        # A nodal displacement has cardinal coefficients sqrt(weight) * value.
+        forces = self._surface_work_weights[:, None] * coefficients.reshape(-1, DIM)
+        return positions, forces
+
+    def elastic_energy(self) -> float:
+        """Integrate the Hookean strain-energy density in the reference volume."""
+        gradient = np.einsum("pan,nb->pab", self._energy_gradient, self._state)
+        strain = 0.5 * (gradient + gradient.swapaxes(1, 2))
+        trace = np.trace(strain, axis1=1, axis2=2)
+        density = 0.5 * self._lam * trace**2 + self._mu * np.sum(strain**2, axis=(1, 2))
+        return float(self._volume_weights @ density)
 
     def surface_points(self) -> Grid:
         """Return surface points of the grid."""

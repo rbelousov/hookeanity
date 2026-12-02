@@ -158,6 +158,9 @@ def test_force_location_frame(angular_grid, resolution, npoints, lmax, location)
         rotation = Rotation.from_rotvec(rotvec).as_matrix()
         sys._rotation = rotation
         sys._translation = np.array([2.0, -1.0, 0.5])
+        previous_force = sys._force.copy()
+        _, work_force = sys.surface_work_state()
+        np.testing.assert_array_equal(sys._force, previous_force)
         body_force = sys._body_force().reshape(-1, DIM)
         direction = lab_direction @ rotation if sys._loc_lab_fixed else lab_direction
         expected_angles = np.array(
@@ -167,6 +170,8 @@ def test_force_location_frame(angular_grid, resolution, npoints, lmax, location)
             ]
         )
         weights = np.array([chi(expected_angles) for chi in inter._angular_functions])
+        expected_work_force = (weights * np.sqrt(inter._aws))[:, None] * force
+        assert work_force == pytest.approx(expected_work_force)
         assert sys._force.reshape(-1, DIM) == pytest.approx(weights[:, None] * force)
         assert body_force == pytest.approx(weights[:, None] * (force @ rotation))
         if first_weights is None:
@@ -332,6 +337,71 @@ def test_traction(system):
 
     value = sys._trac @ sys._state.ravel()
     assert value == pytest.approx(expected)
+
+
+def test_surface_work_state_at_grid_node():
+    """Convert cardinal forces to nodal work and include rigid lab motion."""
+    resolution = (5, 12)
+    lmax = 5
+    angles = Interpolation(resolution, lmax=lmax).grid()[-12:, 1:]
+    node = 2
+    force = np.array([0.1, -0.3, 0.2])
+    rotation = Rotation.from_rotvec([0.3, 0.1, -0.2]).as_matrix()
+    shift = np.array([0.2, -0.4, 0.5])
+    theta, phi = map(float, angles[node])
+    location = (theta, phi, False)
+    initial = System(
+        resolution,
+        1.0,
+        1.0,
+        0.01,
+        lmax=lmax,
+        f_loc=location,
+        f_ext=force,
+        rotation=rotation,
+    )
+    final = System(
+        resolution,
+        1.0,
+        1.0,
+        0.01,
+        lmax=lmax,
+        f_loc=location,
+        f_ext=force,
+        rotation=rotation,
+        translation=shift,
+    )
+    x0, f0 = initial.surface_work_state()
+    x1, f1 = final.surface_work_state()
+
+    expected_forces = np.zeros_like(f0)
+    expected_forces[node] = force
+    np.testing.assert_allclose(f0, expected_forces, atol=1e-12)
+    np.testing.assert_allclose(f1, expected_forces, atol=1e-12)
+    assert 0.5 * np.sum((f0 + f1) * (x1 - x0)) == pytest.approx(force @ shift)
+    assert final.elastic_energy() == 0.0
+
+
+def test_elastic_energy_of_dilation():
+    """Compare the integrated strain energy with a uniformly dilated unit ball."""
+    resolution = (5, 12)
+    lmax = 5
+    lam, mu = 1.0, 0.6
+    dilation = 1e-3
+    grid = Interpolation(resolution, lmax=lmax).grid()
+    state = dilation * System._spherical_to_cartesian(grid)
+    sys = System(
+        resolution,
+        lam,
+        mu,
+        0.01,
+        lmax=lmax,
+        state=state,
+        rotation=Rotation.from_rotvec([0.3, 0.1, -0.2]).as_matrix(),
+        translation=(0.2, -0.4, 0.5),
+    )
+    expected = (4 * np.pi / 3) * (4.5 * lam + 3 * mu) * dilation**2
+    assert sys.elastic_energy() == pytest.approx(expected, rel=0.01)
 
 
 def test_system_smoke(system_zero_state):
